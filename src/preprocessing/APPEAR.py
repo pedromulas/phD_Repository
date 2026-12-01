@@ -18,6 +18,11 @@ import mne
 import numpy as np
 
 try:  # Supports both ``python -m`` and direct script execution.
+    from functions.eeg_channel_names import ecg_channel_names, read_raw_eeglab
+    from functions.eeg_preprocessing import (
+        _filter_and_resample, _trailing_zero_samples, cardiac_archive, cardiac_event_samples,
+        prepare_cardiac_tracks, trimmed_input_crop,
+    )
     from functions.appear_utils import (
         add_bad_interval_annotations,
         apply_event_locked_aas,
@@ -30,6 +35,11 @@ try:  # Supports both ``python -m`` and direct script execution.
     from functions.preprocessing_window import crop_mne_raw
 except ModuleNotFoundError:  # pragma: no cover - direct execution convenience
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from functions.eeg_channel_names import ecg_channel_names, read_raw_eeglab
+    from functions.eeg_preprocessing import (
+        _filter_and_resample, _trailing_zero_samples, cardiac_archive, cardiac_event_samples,
+        prepare_cardiac_tracks, trimmed_input_crop,
+    )
     from functions.appear_utils import add_bad_interval_annotations, apply_event_locked_aas, detect_bad_intervals_for_ica, load_subject_fmri_acquisition
     from functions.fastr_ga import FASTRConfig, fastr_remove_gradient_artifact
     from functions.ica_conventional import apply_conventional_ica
@@ -42,19 +52,17 @@ DEFAULT_FMRI_ROOT = Path("data/raw/Dataset1/Simultaneous_EEG_fMRI/BIDS_dataset_M
 _AUXILIARY_TOKENS = ("ECG", "EKG", "VREF", "TRIG", "STI", "MISC", "RESP", "EOG", "EMG", "AUX")
 
 
-def _eeg_channel_names(raw: mne.io.BaseRaw) -> list[str]:
-    names = [name for name in raw.ch_names if not any(token in name.upper() for token in _AUXILIARY_TOKENS)]
+def _eeg_channel_names(raw: mne.io.BaseRaw, ecg: str | None = None) -> list[str]:
+    cardiac = ecg_channel_names(raw, ecg)
+    names = [name for name in raw.ch_names if name not in cardiac and not any(token in name.upper() for token in _AUXILIARY_TOKENS)]
     if len(names) < 2:
         raise ValueError("Fewer than two EEG channels remain after excluding auxiliary channels.")
     return names
 
 
 def _ecg_channel_name(raw: mne.io.BaseRaw, requested: str | None) -> str | None:
-    if requested is not None:
-        if requested not in raw.ch_names:
-            raise ValueError(f"ECG channel not found: {requested}")
-        return requested
-    return next((name for name in raw.ch_names if "ECG" in name.upper() or "EKG" in name.upper()), None)
+    names = ecg_channel_names(raw, requested)
+    return requested or next(iter(names), None)
 
 
 def _set_selected_data(raw: mne.io.BaseRaw, names: list[str], data: np.ndarray) -> mne.io.BaseRaw:
@@ -64,13 +72,31 @@ def _set_selected_data(raw: mne.io.BaseRaw, names: list[str], data: np.ndarray) 
     return updated
 
 
-def _notch_frequencies(slice_frequency_hz: float, high_hz: float) -> list[float]:
-    frequencies = [26.0, 60.0]
-    harmonic = slice_frequency_hz
-    while harmonic < high_hz:
-        frequencies.append(harmonic)
-        harmonic += slice_frequency_hz
-    return sorted({round(frequency, 8) for frequency in frequencies if frequency < high_hz})
+def _apply_gradient_fastr(
+    eeg_data: np.ndarray,
+    fs: float,
+    *,
+    tr_sec: float,
+    n_slices: int,
+    use_fmri_checkpoint: bool,
+    calibration_seconds: float,
+    channel_names: list[str],
+) -> dict[str, object]:
+    """Apply FASTR/OBS with aligned volume templates on the original EEG grid."""
+    return fastr_remove_gradient_artifact(
+        eeg_data,
+        fs,
+        FASTRConfig(
+            artifact_period_s=tr_sec,
+            offset=0,
+            use_fmri_bounds=use_fmri_checkpoint,
+            tr_sec=tr_sec,
+            n_slices=n_slices,
+            calibration_seconds=calibration_seconds,
+            align_volume_templates=True,
+        ),
+        channel_names=channel_names,
+    )
 
 
 def run_appear(
@@ -91,48 +117,44 @@ def run_appear(
     crop_duration_seconds: float | None = None,
 ) -> tuple[mne.io.BaseRaw, dict[str, object]]:
     """Run the core APPEAR stages and return a cleaned MNE recording."""
-    raw = mne.io.read_raw_eeglab(eeg_path, preload=True, verbose="ERROR")
+    raw = read_raw_eeglab(eeg_path, preload=True, verbose="ERROR")
     raw, crop_info = crop_mne_raw(raw, crop_start_seconds, crop_duration_seconds)
     acquisition = load_subject_fmri_acquisition(fmri_root, subject)
     tr_sec, n_slices = float(acquisition["tr_sec"]), int(acquisition["n_slices"])
     slice_period, slice_frequency = tr_sec / n_slices, n_slices / tr_sec
-    eeg_names = _eeg_channel_names(raw)
+    ecg_name = _ecg_channel_name(raw, ecg_channel)
+    eeg_names = _eeg_channel_names(raw, ecg_name)
     eeg_data = raw.get_data(picks=eeg_names)
     fs = float(raw.info["sfreq"])
 
-    # APPEAR's fmrib_fastr stage is represented by the existing adaptive
-    # FASTR/OBS-like function. With no scanner triggers, T0/Tf is optional.
-    ga_result = fastr_remove_gradient_artifact(
+    ga_result = _apply_gradient_fastr(
         eeg_data,
         fs,
-        FASTRConfig(
-            artifact_period_s=slice_period,
-            use_fmri_bounds=use_fmri_checkpoint,
-            tr_sec=tr_sec,
-            n_slices=n_slices,
-            calibration_seconds=calibration_seconds,
-        ),
-        detection_signal=eeg_data,
+        tr_sec=tr_sec,
+        n_slices=n_slices,
+        use_fmri_checkpoint=use_fmri_checkpoint,
+        calibration_seconds=calibration_seconds,
         channel_names=eeg_names,
     )
     raw_ga = _set_selected_data(raw, eeg_names, np.asarray(ga_result["cleaned_signal"]))
 
-    raw_filtered = raw_ga.copy().load_data()
-    raw_filtered.filter(low_hz, high_hz, picks=eeg_names, method="fir", verbose="ERROR")
-    notches = [frequency for frequency in _notch_frequencies(slice_frequency, high_hz) if frequency < raw_filtered.info["sfreq"] / 2]
-    if notches:
-        raw_filtered.notch_filter(notches, picks=eeg_names, method="fir", verbose="ERROR")
-    if downsample_hz > 0 and downsample_hz < raw_filtered.info["sfreq"]:
-        raw_filtered.resample(downsample_hz, npad="auto", verbose="ERROR")
+    trailing = _trailing_zero_samples(raw)
+    raw_filtered, notches = _filter_and_resample(
+        raw_ga, eeg_names, low_hz=low_hz, high_hz=high_hz,
+        slice_frequency_hz=slice_frequency, downsample_hz=downsample_hz,
+        trailing_zero_samples=trailing, ecg_channel=ecg_name,
+    )
+    crop_info = trimmed_input_crop(crop_info, trailing, fs)
+    native_ecg, gradient_ecg = prepare_cardiac_tracks(
+        raw, eeg_names, tr_sec, ecg_channel=ecg_name,
+        start=ga_result["fmri_start_sample"], stop=ga_result["fmri_end_sample"],
+    )
 
-    eeg_names = _eeg_channel_names(raw_filtered)
     raw_bcg = raw_filtered.copy().load_data()
-    ecg_name = _ecg_channel_name(raw_bcg, ecg_channel)
     bcg_result: dict[str, object] = {"applied": False, "reason": "disabled" if skip_bcg else "no ECG channel"}
     if not skip_bcg and ecg_name is not None:
         try:
-            events, _, _ = mne.preprocessing.find_ecg_events(raw_bcg, ch_name=ecg_name, verbose="ERROR")
-            event_samples = events[:, 0] - raw_bcg.first_samp
+            event_samples = cardiac_event_samples(gradient_ecg, raw_bcg, ecg_name)
             corrected, bcg_details = apply_event_locked_aas(raw_bcg.get_data(picks=eeg_names), event_samples, float(raw_bcg.info["sfreq"]))
             raw_bcg = _set_selected_data(raw_bcg, eeg_names, corrected)
             bcg_result = {"applied": True, "ecg_channel": ecg_name, "n_events": int(len(bcg_details["event_samples"])), "template_window": 21}
@@ -159,6 +181,7 @@ def run_appear(
             "offset", "period_samples", "use_fmri_bounds", "fmri_start_sample", "fmri_end_sample",
             "fmri_start_sec", "fmri_end_sec", "gradient_detection_used", "t_bold_sample",
             "t_bold_end_sample", "t_bold_sec", "t_bold_end_sec",
+            "tail_samples", "tail_corrected_samples", "rejected_template_samples",
         )
     }
     details: dict[str, object] = {
@@ -172,6 +195,7 @@ def run_appear(
         "ga": ga_summary,
         "notch_frequencies_hz": notches,
         "downsample_hz": float(raw_clean.info["sfreq"]),
+        "ecg_gradient_reference": True,
         "bcg": bcg_result,
         "bad_intervals_sec": bad_intervals,
         "ica_method": ica_result["method"],
@@ -181,6 +205,8 @@ def run_appear(
         "ica_components": int(ica_result["ica"].n_components_),
         # Kept out of the JSON metadata; the CLI stores it as a standard FIF
         # ICA file for MNE visualisation.
+        "_native_ecg": native_ecg,
+        "_gradient_ecg": gradient_ecg,
         "_ica_object": ica_result["ica"],
         "_ica_picks": ica_result["picks"],
         "_ica_topographies": ica_result["ica"].get_components(),
@@ -225,7 +251,11 @@ def main() -> None:
         args.preprocessing_root, args.dataset_name, "APPEAR", args.subject, args.task,
     )
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    np.savez_compressed(output_path, cleaned_signal=clean.get_data(), fs=float(clean.info["sfreq"]), channel_names=np.asarray(clean.ch_names))
+    cardiac = cardiac_archive(details.pop("_native_ecg"), details.pop("_gradient_ecg"))
+    np.savez_compressed(
+        output_path, cleaned_signal=clean.get_data(), fs=float(clean.info["sfreq"]),
+        channel_names=np.asarray(clean.ch_names), **cardiac,
+    )
     ica = details.pop("_ica_object")
     ica_picks = details.pop("_ica_picks")
     ica_topographies = details.pop("_ica_topographies")

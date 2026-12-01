@@ -14,17 +14,24 @@ import mne
 import numpy as np
 from scipy.signal import welch
 
+try:
+    from .eeg_channel_names import ecg_channel_names
+except ImportError:  # Direct imports from the functions directory.
+    from eeg_channel_names import ecg_channel_names
+
 
 def _eeg_picks(raw: mne.io.BaseRaw, picks: Sequence[str] | None) -> list[str]:
     """Resolve EEG channels, excluding ECG and other auxiliary channels."""
+    cardiac = ecg_channel_names(raw)
     if picks is not None:
         resolved = list(picks)
         missing = [name for name in resolved if name not in raw.ch_names]
         if missing:
             raise ValueError(f"Channels not found in Raw: {missing}")
-        return resolved
-    indices = mne.pick_types(raw.info, eeg=True, eog=False, ecg=False, emg=False, misc=False)
-    resolved = [raw.ch_names[index] for index in indices]
+    else:
+        indices = mne.pick_types(raw.info, eeg=True, eog=False, ecg=False, emg=False, misc=False)
+        resolved = [raw.ch_names[index] for index in indices]
+    resolved = [name for name in resolved if name not in cardiac]
     if len(resolved) < 2:
         raise ValueError("ICA requires at least two EEG channels.")
     return resolved
@@ -58,7 +65,7 @@ def fit_fastica(
         random_state=random_state,
         max_iter=max_iter,
     )
-    ica.fit(fit_raw, verbose="ERROR")
+    ica.fit(fit_raw, reject_by_annotation=True, verbose="ERROR")
     return ica, fit_raw, selected
 
 
@@ -93,9 +100,11 @@ def rank_components_by_ga_frequency(
     return ga_power / np.maximum(total_power, np.finfo(float).eps)
 
 
-def suggest_ocular_muscle_components(ica: mne.preprocessing.ICA, raw: mne.io.BaseRaw) -> tuple[list[int], list[int]]:
+def suggest_ocular_muscle_components(
+    ica: mne.preprocessing.ICA, raw: mne.io.BaseRaw, *, omit_bad_segments: bool = False,
+) -> tuple[list[int], list[int]]:
     """Conservatively suggest frontal ocular and high-frequency muscle ICs."""
-    sources = ica.get_sources(raw).get_data()
+    sources = ica.get_sources(raw).get_data(reject_by_annotation="omit" if omit_bad_segments else None)
     frequencies, psd = welch(sources, fs=float(raw.info["sfreq"]), axis=-1, nperseg=min(4096, sources.shape[-1]))
     def power(low: float, high: float) -> np.ndarray:
         mask = (frequencies >= low) & (frequencies < high)
@@ -126,6 +135,7 @@ def apply_conventional_ica(
     auto_muscle: bool = False,
     random_state: int | None = 97,
     max_iter: int | str = "auto",
+    omit_bad_segments_in_scoring: bool = False,
 ) -> tuple[mne.io.BaseRaw, dict[str, Any]]:
     """Fit FastICA, exclude selected components, and return a cleaned Raw.
 
@@ -148,7 +158,7 @@ def apply_conventional_ica(
             automatic = np.argsort(scores)[::-1][: min(n_auto_components, scores.size)].astype(int).tolist()
     elif n_auto_components:
         raise ValueError("ga_frequency_hz is required when n_auto_components is greater than zero.")
-    ocular, muscle = suggest_ocular_muscle_components(ica, scoring_raw)
+    ocular, muscle = suggest_ocular_muscle_components(ica, scoring_raw, omit_bad_segments=omit_bad_segments_in_scoring)
     if auto_ocular:
         automatic.extend(ocular)
     if auto_muscle:

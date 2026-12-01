@@ -331,6 +331,8 @@ def apply_sliding_window_obs(
     n_components: int = 4,
     remove_mean: bool = True,
     normalize: bool = False,
+    *,
+    reference_mask: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Apply OBS using a fixed-size sliding window over segments."""
     _validate_n_components(n_components)
@@ -347,6 +349,25 @@ def apply_sliding_window_obs(
     for idx in range(n_segments):
         start, stop = _fixed_window_bounds(n_segments, idx, window_size)
         window_segments = segments[start:stop]
+        if reference_mask is not None:
+            neighbors = np.arange(start, stop)
+            neighbors = neighbors[reference_mask[neighbors] & (neighbors != idx)]
+            cleaned[idx] = segments[idx]
+            if neighbors.size < 2:
+                continue
+            reference = segments[neighbors]
+            if not reference_mask[idx]:
+                # A non-repeating transient must not drive the projection.
+                cleaned[idx] -= np.median(reference, axis=0)
+                continue
+            X, _ = prepare_obs_matrix(reference, remove_mean=remove_mean, normalize=normalize)
+            basis = compute_obs_basis(X, n_components=n_components)
+            basis_bank[idx, :basis.shape[0]] = basis
+            _, params = prepare_obs_matrix(segments[idx:idx + 1], remove_mean=remove_mean, normalize=normalize)
+            cleaned[idx] -= reconstruct_artifact(
+                segments[idx], basis, mean=float(params["means"][0]), scale=float(params["scales"][0]),
+            )
+            continue
         X, params = prepare_obs_matrix(window_segments, remove_mean=remove_mean, normalize=normalize)
         basis = compute_obs_basis(X, n_components=n_components)
         basis_bank[idx, : basis.shape[0]] = basis

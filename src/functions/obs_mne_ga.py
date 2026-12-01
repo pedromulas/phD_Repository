@@ -6,6 +6,11 @@ from typing import Iterable
 import mne
 import numpy as np
 
+if __package__:
+    from .eeg_channel_names import read_raw_eeglab
+else:  # Direct script execution
+    from eeg_channel_names import read_raw_eeglab
+
 
 def tr_to_samples(TR: float, fs: float) -> int:
     """Convert repetition time from seconds to samples."""
@@ -92,7 +97,7 @@ def segment_signal(signal: np.ndarray, T_samples: int, offset: int = 0) -> np.nd
 
 def load_raw_eeglab(eeg_path: str | Path, preload: bool = True) -> mne.io.BaseRaw:
     """Load an EEGLAB file as MNE Raw."""
-    return mne.io.read_raw_eeglab(Path(eeg_path), preload=preload, verbose="ERROR")
+    return read_raw_eeglab(Path(eeg_path), preload=preload, verbose="ERROR")
 
 
 def prepare_raw_for_obs(

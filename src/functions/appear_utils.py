@@ -10,9 +10,11 @@ import numpy as np
 from scipy.signal import butter, sosfiltfilt
 
 try:
-    from functions.load_fmri_metadata import find_fmri_files, load_fmri_metadata
-    from functions.obs_ga import apply_sliding_window_obs
+    from .bcg_alignment import align_bcg_events
+    from .load_fmri_metadata import find_fmri_files, load_fmri_metadata
+    from .obs_ga import apply_sliding_window_obs
 except ModuleNotFoundError:  # pragma: no cover - direct script execution convenience
+    from bcg_alignment import align_bcg_events
     from load_fmri_metadata import find_fmri_files, load_fmri_metadata
     from obs_ga import apply_sliding_window_obs
 
@@ -29,6 +31,26 @@ def load_subject_fmri_acquisition(fmri_root: Path, subject: str) -> dict[str, ob
     return {"tr_sec": float(tr), "n_slices": int(n_slices), "path": metadata["path"], "json_path": metadata["json_path"]}
 
 
+def _center_cardiac_epochs(
+    epochs: np.ndarray, baseline_sec: tuple[float, float] | None, fs: float, start_offset: int,
+) -> None:
+    if baseline_sec is not None:
+        start, stop = (int(round(value * fs)) - start_offset for value in baseline_sec)
+        if not 0 <= start < stop <= epochs.shape[-1] or baseline_sec[1] > 0:
+            raise ValueError("The baseline must contain samples within the pre-event window.")
+        epochs -= np.median(epochs[..., start:stop], axis=-1, keepdims=True)
+
+
+def _cardiac_taper(epoch_samples: int, taper_sec: float, fs: float) -> np.ndarray:
+    window = np.ones(epoch_samples)
+    taper_samples = min(int(round(taper_sec * fs)), epoch_samples // 2)
+    if taper_samples:
+        ramp = 0.5 - 0.5 * np.cos(np.pi * np.arange(taper_samples) / taper_samples)
+        window[:taper_samples] = ramp
+        window[-taper_samples:] = ramp[::-1]
+    return window
+
+
 def apply_event_locked_aas(
     signal: np.ndarray,
     event_samples: Sequence[int],
@@ -36,20 +58,28 @@ def apply_event_locked_aas(
     tmin_sec: float = -0.2,
     tmax_sec: float = 0.6,
     template_window: int = 21,
+    *,
+    baseline_sec: tuple[float, float] | None = None,
+    taper_sec: float = 0.0,
 ) -> tuple[np.ndarray, dict[str, np.ndarray | float | int]]:
     """Subtract sliding AAS templates around cardiac-event samples.
 
-    Contributions from overlapping cardiac windows are averaged. Samples not
-    covered by a complete event window remain unchanged.
+    Baseline centering affects only the template epochs. Optional cosine
+    tapers fade the correction at each event window's entry and exit.
     """
     data = np.asarray(signal, dtype=np.float64)
-    if data.ndim != 2 or fs <= 0 or tmin_sec >= tmax_sec or template_window < 1:
+    if data.ndim != 2 or fs <= 0 or tmin_sec >= tmax_sec or template_window < 1 or taper_sec < 0:
         raise ValueError("Invalid signal shape or event-AAS parameters.")
     start_offset, stop_offset = int(round(tmin_sec * fs)), int(round(tmax_sec * fs))
+    epoch_samples = stop_offset - start_offset
+    if epoch_samples < 1:
+        raise ValueError("The cardiac window is shorter than one sample.")
     valid = np.asarray([event for event in event_samples if -start_offset <= event and event + stop_offset <= data.shape[1]], dtype=int)
     if valid.size < 2:
         raise ValueError("At least two complete cardiac windows are required for BCG AAS.")
     epochs = np.stack([data[:, event + start_offset : event + stop_offset] for event in valid], axis=1)
+    _center_cardiac_epochs(epochs, baseline_sec, fs, start_offset)
+    window = _cardiac_taper(epoch_samples, taper_sec, fs)
     corrections = np.zeros_like(data)
     weights = np.zeros(data.shape[1], dtype=np.float64)
     half = template_window // 2
@@ -59,11 +89,12 @@ def apply_event_locked_aas(
         left = max(0, right - template_window)
         template = epochs[:, left:right].mean(axis=1)
         start, stop = event + start_offset, event + stop_offset
-        corrections[:, start:stop] += template
-        weights[start:stop] += 1
+        corrections[:, start:stop] += template * window
+        weights[start:stop] += window
     covered = weights > 0
     cleaned = data.copy()
-    cleaned[:, covered] -= corrections[:, covered] / weights[covered]
+    # Keep isolated fades and average only when overlapping weights sum above one.
+    cleaned[:, covered] -= corrections[:, covered] / np.maximum(1, weights[covered])
     return cleaned, {
         "event_samples": valid,
         "tmin_sec": tmin_sec,
@@ -81,39 +112,68 @@ def apply_event_locked_obs(
     tmax_sec: float = 0.6,
     window_size: int = 21,
     n_components: int = 4,
+    *,
+    baseline_sec: tuple[float, float] | None = None,
+    taper_sec: float = 0.0,
+    robust_neighbors: bool = False,
+    align_events: bool = False,
 ) -> tuple[np.ndarray, dict[str, np.ndarray | float | int]]:
     """Suppress cardiac BCG using event-locked sliding-window OBS.
 
     OBS bases are learned independently per EEG channel from neighboring
-    cardiac epochs. The reconstructed artifact contributions are averaged in
-    overlapping epochs before subtraction from the continuous recording.
+    cardiac epochs, optionally centered on a pre-event baseline. Tapered
+    corrections are combined without cancelling their fades at isolated edges.
     """
     data = np.asarray(signal, dtype=np.float64)
-    if data.ndim != 2 or fs <= 0 or tmin_sec >= tmax_sec:
+    if data.ndim != 2 or fs <= 0 or tmin_sec >= tmax_sec or taper_sec < 0:
         raise ValueError("Invalid signal shape or event-OBS parameters.")
     start_offset, stop_offset = int(round(tmin_sec * fs)), int(round(tmax_sec * fs))
+    epoch_samples = stop_offset - start_offset
+    if epoch_samples < 1:
+        raise ValueError("The cardiac window is shorter than one sample.")
     valid = np.asarray([event for event in event_samples if -start_offset <= event and event + stop_offset <= data.shape[1]], dtype=int)
     if valid.size < 2:
         raise ValueError("At least two complete cardiac windows are required for BCG OBS.")
-    epochs = np.stack([data[:, event + start_offset : event + stop_offset] for event in valid], axis=1)
+    if align_events:
+        aligned, bcg_peaks = align_bcg_events(data, valid, fs, start_offset, stop_offset, window_size)
+    else:
+        aligned, bcg_peaks = valid, np.full(valid.shape, -1, dtype=int)
+    epochs = np.stack([data[:, event + start_offset : event + stop_offset] for event in aligned], axis=1)
+    if align_events and baseline_sec is not None:
+        # Keep the existing baseline relative to the R peak, even when OBS shifts.
+        left, right = (round(value * fs) for value in baseline_sec)
+        if not start_offset <= left < right <= min(0, stop_offset):
+            raise ValueError("The baseline must contain samples within the pre-event window.")
+        epochs -= np.median(data[:, valid[:, None] + np.arange(left, right)], axis=-1, keepdims=True)
+    else:
+        _center_cardiac_epochs(epochs, baseline_sec, fs, start_offset)
+    window = _cardiac_taper(epoch_samples, taper_sec, fs)
     corrections = np.zeros_like(data)
     weights = np.zeros(data.shape[1], dtype=np.float64)
     for channel in range(data.shape[0]):
+        reference_mask = None
+        if robust_neighbors and epoch_samples > 1:
+            peaks = np.max(np.abs(np.diff(epochs[channel], axis=-1)), axis=-1)
+            median = np.median(peaks)
+            sigma = 1.4826 * np.median(np.abs(peaks - median))
+            reference_mask = peaks <= max(3 * median, median + 8 * sigma)
         cleaned_epochs, _ = apply_sliding_window_obs(
             epochs[channel], window_size=window_size, n_components=n_components,
-            remove_mean=False, normalize=False,
+            remove_mean=False, normalize=False, reference_mask=reference_mask,
         )
         artifacts = epochs[channel] - cleaned_epochs
-        for index, event in enumerate(valid):
+        for index, event in enumerate(aligned):
             start, stop = event + start_offset, event + stop_offset
-            corrections[channel, start:stop] += artifacts[index]
-    for event in valid:
-        weights[event + start_offset : event + stop_offset] += 1
+            corrections[channel, start:stop] += artifacts[index] * window
+    for event in aligned:
+        weights[event + start_offset : event + stop_offset] += window
     covered = weights > 0
     cleaned = data.copy()
-    cleaned[:, covered] -= corrections[:, covered] / weights[covered]
+    cleaned[:, covered] -= corrections[:, covered] / np.maximum(1, weights[covered])
     return cleaned, {
         "event_samples": valid,
+        "aligned_event_samples": aligned,
+        "bcg_peak_samples": bcg_peaks[bcg_peaks >= 0],
         "tmin_sec": tmin_sec,
         "tmax_sec": tmax_sec,
         "window_size": window_size,

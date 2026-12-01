@@ -9,6 +9,11 @@ import numpy as np
 import torch
 from torch.utils.data import Dataset
 
+if __package__:
+    from .eeg_channel_names import read_raw_eeglab
+else:  # Direct script execution
+    from eeg_channel_names import read_raw_eeglab
+
 try:
     from functions.bcggan_training_data import EEGRecordPair
 except ModuleNotFoundError:  # pragma: no cover - direct script execution convenience
@@ -64,7 +69,7 @@ class DARPairedWindowDataset(Dataset[tuple[torch.Tensor, torch.Tensor]]):
     def _recording(self, cache: dict[int, mne.io.BaseRaw], record_index: int, clean: bool) -> mne.io.BaseRaw:
         if record_index not in cache:
             path = self.records[record_index].clean_set if clean else self.records[record_index].raw_set
-            cache[record_index] = mne.io.read_raw_eeglab(path, preload=False, verbose="ERROR")
+            cache[record_index] = read_raw_eeglab(path, preload=False, verbose="ERROR")
         return cache[record_index]
 
     def __getitem__(self, position: int) -> tuple[torch.Tensor, torch.Tensor]:

@@ -1,6 +1,7 @@
 from pathlib import Path
 
-import mne
+
+from functions.eeg_channel_names import read_raw_eeglab
 
 from functions.lasv_ga import run_lasv_aas_on_raw
 
@@ -27,7 +28,7 @@ def get_eeg_set_path(
 
 def main() -> None:
     eeg_path = get_eeg_set_path(DEFAULT_SUBJECT)
-    raw = mne.io.read_raw_eeglab(eeg_path, preload=True, verbose="ERROR")
+    raw = read_raw_eeglab(eeg_path, preload=True, verbose="ERROR")
 
     if float(raw.info["sfreq"]) != DEFAULT_FS:
         raise ValueError(

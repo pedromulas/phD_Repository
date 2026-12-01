@@ -1,6 +1,11 @@
 # ignorar datos reales
 data/raw/*
-data/processed/*
+/data/preprocessing/
+/data/processed/
+
+# informes locales y sus archivos temporales
+/informes/
+/tmp/pdfs/
 
 # PERMITIR archivos DVC
 !*.dvc

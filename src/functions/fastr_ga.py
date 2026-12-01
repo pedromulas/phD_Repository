@@ -16,10 +16,10 @@ import numpy as np
 from scipy.signal import butter, sosfiltfilt
 
 try:  # Supports both ``python -m functions...`` and direct script execution.
-    from functions.aas_ga import find_best_offset, segment_signal, tr_to_samples
+    from functions.aas_ga import find_best_offset, segment_signal, subtract_volume_gradient, tr_to_samples
     from functions.gradient_sync import GradientSyncDetection, detect_gradient_artifact_start
 except ModuleNotFoundError:  # pragma: no cover - direct execution convenience
-    from aas_ga import find_best_offset, segment_signal, tr_to_samples
+    from aas_ga import find_best_offset, segment_signal, subtract_volume_gradient, tr_to_samples
     from gradient_sync import GradientSyncDetection, detect_gradient_artifact_start
 
 
@@ -37,6 +37,7 @@ class FASTRConfig:
     tr_sec: float | None = None
     n_slices: int | None = None
     calibration_seconds: float = 5.0
+    align_volume_templates: bool = False
 
 
 def _resolve_fmri_bounds(
@@ -147,6 +148,43 @@ def _remove_residual_pca(residual: np.ndarray, templates: np.ndarray, n_componen
     return corrected
 
 
+def _clean_aligned_volumes(
+    data: np.ndarray, period: int, fs: float, config: FASTRConfig,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict[str, object]]:
+    """Use aligned AAS templates, then apply OBS inside validated full volumes."""
+    residual, diagnostics = subtract_volume_gradient(data, period, fs, config.template_window)
+    epochs = segment_signal(residual, period, offset=0)
+    templates = segment_signal(data, period, offset=0) - epochs
+
+    # Keep the AAS correction at partial volumes and coverage boundaries.
+    eligible = np.zeros(epochs.shape[1], dtype=bool)
+    for start, stop in diagnostics["covered_intervals_samples"]:
+        eligible[(start + period - 1) // period : stop // period] = True
+
+    if config.pca_components < 0:
+        raise ValueError("pca_components must be non-negative.")
+    if config.pca_components and np.count_nonzero(eligible) >= 2:
+        selected = epochs[:, eligible]
+        correction = selected - _remove_residual_pca(
+            selected, templates[:, eligible], config.pca_components,
+        )
+        taper_length = min(diagnostics["transition_taper_samples"], period // 2)
+        if taper_length:
+            ramp = 0.5 - 0.5 * np.cos(np.pi * np.arange(taper_length) / taper_length)
+            correction[..., :taper_length] *= ramp
+            correction[..., -taper_length:] *= ramp[::-1]
+        # A projection can reduce total power while adding fast fluctuations.
+        # Keep it only where it also reduces the residual's first-difference energy.
+        for channel, (before, projected) in enumerate(zip(selected, correction)):
+            after = before - projected
+            accepted = np.sum(np.diff(after, axis=-1) ** 2, axis=-1) < np.sum(
+                np.diff(before, axis=-1) ** 2, axis=-1,
+            )
+            before[accepted] = after[accepted]
+            epochs[channel, eligible] = before
+    return residual, templates, epochs, diagnostics
+
+
 def fastr_remove_gradient_artifact(
     signal: np.ndarray,
     fs: float,
@@ -157,8 +195,8 @@ def fastr_remove_gradient_artifact(
 ) -> dict[str, object]:
     """Apply adaptive template subtraction and residual PCA artefact removal.
 
-    Samples outside complete artefact periods are retained unchanged.  The
-    returned ``cleaned_signal`` always has the same shape as ``signal``.
+    Aligned volume templates can also correct matching samples in a final
+    partial volume. ``cleaned_signal`` always has the same shape as ``signal``.
     """
     data = np.asarray(signal, dtype=np.float64)
     was_1d = data.ndim == 1
@@ -177,21 +215,31 @@ def fastr_remove_gradient_artifact(
 
     period_samples = tr_to_samples(config.artifact_period_s, fs)
     offset = config.offset
-    if offset is None:
+    if config.align_volume_templates:
+        if offset not in (None, 0):
+            raise ValueError("Aligned volumes must start at offset zero.")
+        offset = 0
+    elif offset is None:
         offset = find_best_offset(fmri_data, period_samples, reference_channel)
     if not 0 <= offset < period_samples:
         raise ValueError("offset must satisfy 0 <= offset < period_samples.")
 
-    epochs = segment_signal(fmri_data, period_samples, offset)
-    templates = _adaptive_templates(epochs, config.template_window)
-    residual = epochs - templates
-    cleaned_epochs = _remove_residual_pca(residual, templates, config.pca_components)
-
+    volume_diagnostics = {}
     cleaned = data.copy()
-    usable = cleaned_epochs.shape[1] * period_samples
-    cleaned_start = fmri_start + offset
-    cleaned[:, cleaned_start : cleaned_start + usable] = cleaned_epochs.reshape(data.shape[0], -1)
+    if config.align_volume_templates:
+        corrected, templates, cleaned_epochs, volume_diagnostics = _clean_aligned_volumes(
+            fmri_data, period_samples, fs, config,
+        )
+        cleaned[:, fmri_start:fmri_end] = corrected
+    else:
+        epochs = segment_signal(fmri_data, period_samples, offset)
+        templates = _adaptive_templates(epochs, config.template_window)
+        cleaned_epochs = _remove_residual_pca(epochs - templates, templates, config.pca_components)
+        usable = cleaned_epochs.shape[1] * period_samples
+        cleaned_start = fmri_start + offset
+        cleaned[:, cleaned_start : cleaned_start + usable] = cleaned_epochs.reshape(data.shape[0], -1)
     return {
+        **volume_diagnostics,
         "cleaned_signal": cleaned[0] if was_1d else cleaned,
         "offset": offset,
         "period_samples": period_samples,

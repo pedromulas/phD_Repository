@@ -10,8 +10,12 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
-import mne
 import numpy as np
+
+if __package__:
+    from .eeg_channel_names import read_raw_eeglab
+else:  # Direct script execution
+    from eeg_channel_names import read_raw_eeglab
 
 try:  # Supports both ``python -m functions...`` and direct script execution.
     from functions.fastr_ga import FASTRConfig, bandpass_filter, fastr_remove_gradient_artifact
@@ -32,7 +36,7 @@ def get_eeg_set_path(subject: str, task: str, eeg_root: Path = DEFAULT_EEG_ROOT)
 
 def load_eeglab_fdt(set_path: Path) -> tuple[np.ndarray, float, list[str]]:
     """Load a .set/.fdt recording as a channels-by-samples NumPy array."""
-    raw = mne.io.read_raw_eeglab(set_path, preload=True, verbose="ERROR")
+    raw = read_raw_eeglab(set_path, preload=True, verbose="ERROR")
     return raw.get_data(), float(raw.info["sfreq"]), list(raw.ch_names)
 
 

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Sequence
 
 import numpy as np
 from scipy.signal import correlate, correlation_lags
@@ -468,6 +468,255 @@ def reconstruct_signal(
         return reconstructed
 
     raise ValueError("segments must have shape (n_segments, T) or (n_channels, n_segments, T).")
+
+
+def _template_on_target(
+    segments: np.ndarray, neighbors: np.ndarray, lags: np.ndarray, target_lag: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Estimate a robust template from the measured overlap on the target's grid."""
+    period = segments.shape[-1]
+    shifts = target_lag - lags[neighbors]
+    if not np.any(shifts):
+        template = np.median(segments[:, neighbors, :], axis=1)
+        template -= template.mean(axis=1, keepdims=True)
+        return template, np.ones(period, dtype=bool)
+
+    aligned = np.full((segments.shape[0], neighbors.size, period), np.nan)
+    valid = np.zeros(period, dtype=bool)
+    for index, (neighbor, shift) in enumerate(zip(neighbors, shifts)):
+        start, stop = max(0, shift), min(period, period + shift)
+        if start < stop:
+            aligned[:, index, start:stop] = segments[:, neighbor, start - shift : stop - shift]
+            valid[start:stop] = True
+
+    template = np.zeros((segments.shape[0], period))
+    if valid.any():
+        # Retain the target's DC level when subtracting the periodic pattern.
+        values = np.nanmedian(aligned[:, :, valid], axis=1)
+        template[:, valid] = values - values.mean(axis=1, keepdims=True)
+    return template, valid
+
+
+def _validate_gradient_coverage(
+    signal: np.ndarray, correction: np.ndarray, coverage: np.ndarray, fs: float,
+    phase_changes: Sequence[int] = (), tail_start: int | None = None,
+    *, refine_onset: bool = False,
+) -> np.ndarray:
+    """Keep only intervals with gradient-like activity matching the template."""
+    window = max(2, round(0.1 * fs))
+    supported = np.zeros_like(coverage)
+    valid_pairs = coverage[:-1] & coverage[1:]
+    tail_start = coverage.size if tail_start is None else tail_start
+    tail_window = max(3, round(0.02 * fs))
+    active_intervals = np.unique(np.r_[0, phase_changes, tail_start, coverage.size].astype(int))
+    intervals = (
+        (begin, end, tail_window if begin >= tail_start else window)
+        for begin, end in zip(active_intervals[:-1], active_intervals[1:])
+    )
+    blocks = (
+        (start, min(start + size, end), end)
+        for begin, end, size in intervals
+        for start in range(begin, end, size)
+    )
+    def matches(start: int, sample_stop: int, interval_end: int) -> bool:
+        stop = min(sample_stop, interval_end - 1)
+        valid = valid_pairs[start:stop]
+        if np.count_nonzero(valid) < 2:
+            return False
+        # Compare the local waveform without letting isolated EEG spikes dominate the decision.
+        observed = np.diff(signal[:, start : stop + 1], axis=1)[:, valid]
+        expected = np.diff(correction[:, start : stop + 1], axis=1)[:, valid]
+        limit = 2 * np.max(np.abs(expected), axis=1, keepdims=True)
+        observed = np.clip(observed, -limit, limit)
+        cross = np.sum(observed * expected, axis=1)
+        expected_power = np.sum(expected**2, axis=1)
+        norm = np.sqrt(np.sum(observed**2, axis=1) * expected_power)
+        match = np.divide(cross, norm, out=np.zeros_like(cross), where=norm > 0)
+        gain = np.divide(cross, expected_power, out=np.zeros_like(cross), where=expected_power > 0)
+        return np.median(match) >= 0.5 and np.median(gain) >= 0.5
+
+    fine_window = max(3, round(0.005 * fs))
+    for start, sample_stop, interval_end in blocks:
+        if matches(start, sample_stop, interval_end):
+            supported[start:sample_stop] = True
+        elif start >= tail_start and start > 0 and supported[start - 1]:
+            # Refine the last matching prefix when a window straddles scanner shutoff.
+            for left in range(start, sample_stop, fine_window):
+                right = min(left + fine_window, sample_stop)
+                if not matches(left, right, interval_end):
+                    break
+                supported[left:right] = True
+    if refine_onset:
+        covered = np.flatnonzero(supported & coverage)
+        if covered.size:
+            onset = int(covered[0])
+            preceding = max(0, onset - window)
+            for right in range(onset, preceding, -fine_window):
+                left = max(preceding, right - fine_window)
+                if not matches(left, right, onset + 1):
+                    break
+                supported[left:right] = True
+    return coverage & supported
+
+
+def _refine_phase_transitions(
+    signal: np.ndarray,
+    segments: np.ndarray,
+    correction: np.ndarray,
+    coverage: np.ndarray,
+    groups: np.ndarray,
+    reliable: np.ndarray,
+    lags: np.ndarray,
+    reference_picks: np.ndarray,
+    window_size: int,
+    min_shift: int,
+) -> list[dict[str, int]]:
+    """Locate phase changes inside volumes using templates from both sides."""
+    period = segments.shape[-1]
+    transitions = []
+    for left, boundary, right in zip(groups[:-2], groups[1:-1], groups[2:]):
+        # Keep the two volumes being evaluated out of both reference templates.
+        before = np.flatnonzero(reliable[left : boundary - 1]) + left
+        after = np.flatnonzero(reliable[boundary + 1 : right]) + boundary + 1
+        if min(before.size, after.size) < 2:
+            continue
+        before = before[-window_size:]
+        after = after[:window_size]
+        early, early_valid = _template_on_target(segments, before, lags, round(np.median(lags[before])))
+        late, late_valid = _template_on_target(segments, after, lags, round(np.median(lags[after])))
+        if not (early_valid.all() and late_valid.all()):
+            continue
+
+        start = (boundary - 1) * period
+        stop = (boundary + 1) * period
+        observed = np.diff(signal[reference_picks, start:stop], axis=1)
+        early_diff = np.diff(np.tile(early[reference_picks], (1, 2)), axis=1)
+        late_diff = np.diff(np.tile(late[reference_picks], (1, 2)), axis=1)
+        scale = np.maximum(
+            np.quantile(np.maximum(np.abs(early_diff), np.abs(late_diff)), 0.9, axis=1, keepdims=True),
+            np.finfo(float).eps,
+        )
+        early_error = np.median(np.minimum(((observed - early_diff) / scale) ** 2, 4), axis=0)
+        late_error = np.median(np.minimum(((observed - late_diff) / scale) ** 2, 4), axis=0)
+        costs = late_error.sum() + np.r_[0, np.cumsum(early_error - late_error)]
+        split = int(np.argmin(costs))
+        if abs(split - period) < min_shift or costs[split] >= 0.95 * costs[period]:
+            continue
+
+        begin, end = sorted((split, period))
+        template = late if split < period else early
+        correction[:, start + begin : start + end] = template[:, np.arange(begin, end) % period]
+        coverage[start + begin : start + end] = True
+        transitions.append({"nominal_sample": int(boundary * period), "refined_sample": int(start + split)})
+    return transitions
+
+
+def subtract_volume_gradient(
+    signal: np.ndarray, period: int, fs: float, window_size: int = 21,
+    *, refine_onset: bool = False, reference_picks: Sequence[int] | None = None,
+) -> tuple[np.ndarray, dict[str, Any]]:
+    """Subtract local volume templates without shifting the recorded EEG."""
+    segments = segment_signal(signal, period, offset=0)
+    n_volumes = segments.shape[1]
+    reference_picks = (
+        np.linspace(0, segments.shape[0] - 1, min(7, segments.shape[0]), dtype=int)
+        if reference_picks is None else np.asarray(reference_picks, dtype=int)
+    )
+    channel_lags = np.stack([iterative_realignment(segments[pick])[2] for pick in reference_picks])
+    detected_lags = np.rint(np.median(channel_lags, axis=0)).astype(int)
+    tolerance = max(1, round(0.010 * fs))
+    agreement = (np.abs(channel_lags - detected_lags) <= tolerance).sum(axis=0)
+
+    # Separate sustained phase changes while ignoring isolated lag spikes.
+    padded = np.pad(detected_lags, 1, mode="edge")
+    smooth_lags = np.median(np.stack((padded[:-2], padded[1:-1], padded[2:])), axis=0).astype(int)
+    boundaries = np.flatnonzero(np.abs(np.diff(smooth_lags)) > tolerance) + 1
+    reliable = (agreement > len(reference_picks) / 2) & (np.abs(detected_lags - smooth_lags) <= tolerance)
+    lags = np.where(reliable, detected_lags, smooth_lags)
+
+    correction = np.zeros_like(signal, dtype=float)
+    coverage = np.zeros(signal.shape[1], dtype=bool)
+    groups = np.r_[0, boundaries, n_volumes]
+    for start, stop in zip(groups[:-1], groups[1:]):
+        candidates = np.flatnonzero(reliable[start:stop]) + start
+        if candidates.size < 2:
+            continue
+        for index in range(start, stop):
+            # Exclude the target itself so unique EEG transients cannot enter its own template.
+            neighbors = candidates[candidates != index]
+            center = np.searchsorted(neighbors, index)
+            left, right = _fixed_window_bounds(neighbors.size, center, window_size)
+            template, valid = _template_on_target(segments, neighbors[left:right], lags, lags[index])
+            block = slice(index * period, (index + 1) * period)
+            correction[:, block] = template
+            coverage[block] = valid
+
+    transitions = _refine_phase_transitions(
+        signal, segments, correction, coverage, groups, reliable, lags, reference_picks, window_size,
+        min_shift=max(1, tolerance // 2),
+    )
+
+    tail_start = n_volumes * period
+    tail = signal[:, tail_start:]
+    tail_similarity = None
+    if tail.shape[1] > 2 * tolerance and candidates.size >= 2:
+        neighbors = candidates[-window_size:]
+        final_lag = smooth_lags[-1]
+        # Estimate phase near the preceding complete volume. The scanner may
+        # stop within the tail, so later quiet EEG must not drive the fit.
+        template, valid = _template_on_target(segments, neighbors, lags, final_lag)
+        fit_stop = min(tail.shape[1] - tolerance, max(2 * tolerance, round(0.2 * fs)))
+        positions = np.arange(tolerance, fit_stop)
+        offsets = np.arange(-tolerance, tolerance + 1)
+        positions = positions[np.all(valid[positions[None, :] - offsets[:, None]], axis=0)]
+        if positions.size >= max(2, tolerance):
+            observed = tail[reference_picks[:, None], positions]
+            observed = observed - observed.mean(axis=1, keepdims=True)
+            expected = template[reference_picks[:, None, None], positions[None, :] - offsets[:, None]]
+            expected = expected - expected.mean(axis=-1, keepdims=True)
+            numerator = np.sum(expected * observed[:, None, :], axis=-1)
+            denominator = np.linalg.norm(expected, axis=-1) * np.linalg.norm(observed, axis=-1)[:, None]
+            scores = np.divide(numerator, denominator, out=np.zeros_like(numerator), where=denominator > 0)
+            consensus = np.median(scores, axis=0)
+            best = int(np.argmax(consensus))
+            tail_similarity = float(consensus[best])
+            if tail_similarity >= 0.5:
+                template, valid = _template_on_target(segments, neighbors, lags, final_lag + offsets[best])
+                correction[:, tail_start:] = template[:, :tail.shape[1]]
+                coverage[tail_start:] = valid[:tail.shape[1]]
+
+    proposed_coverage = int(coverage.sum())
+    coverage = _validate_gradient_coverage(
+        signal, correction, coverage, fs, [item["refined_sample"] for item in transitions], tail_start,
+        refine_onset=refine_onset,
+    )
+    correction[:, ~coverage] = 0
+
+    # Taper only the correction at transitions into and out of valid coverage.
+    edges = np.flatnonzero(np.diff(np.r_[False, coverage, False]))
+    for start, stop in zip(edges[::2], edges[1::2]):
+        taper_length = min(tolerance, (stop - start) // 2)
+        if taper_length:
+            ramp = 0.5 - 0.5 * np.cos(np.pi * np.arange(taper_length) / taper_length)
+            correction[:, start : start + taper_length] *= ramp
+            end_length = min(taper_length, max(1, round(0.002 * fs))) if stop > tail_start else taper_length
+            end_ramp = 0.5 - 0.5 * np.cos(np.pi * np.arange(end_length) / end_length)
+            correction[:, stop - end_length : stop] *= end_ramp[::-1]
+
+    return signal - correction, {
+        "volume_lags_samples": lags.tolist(),
+        "detected_volume_lags_samples": detected_lags.tolist(),
+        "lag_agreement_channels": agreement.tolist(),
+        "lag_reference_indices": reference_picks.tolist(),
+        "phase_boundaries_volumes": boundaries.tolist(),
+        "refined_phase_transitions": transitions,
+        "covered_intervals_samples": edges.reshape(-1, 2).tolist(),
+        "rejected_template_samples": proposed_coverage - int(coverage.sum()),
+        "tail_samples": tail.shape[1],
+        "tail_corrected_samples": int(coverage[tail_start:].sum()),
+        "tail_match_correlation": tail_similarity,
+        "transition_taper_samples": tolerance,
+    }
 
 
 def run_aas_pipeline(

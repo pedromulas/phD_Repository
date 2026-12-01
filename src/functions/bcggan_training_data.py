@@ -9,6 +9,11 @@ import warnings
 import mne
 import numpy as np
 
+if __package__:
+    from .eeg_channel_names import read_raw_eeglab
+else:  # Direct script execution
+    from eeg_channel_names import read_raw_eeglab
+
 try:
     import torch
     from torch import Tensor
@@ -67,8 +72,8 @@ def find_gradient_corrected_pairs(raw_root: Path, corrected_root: Path, task: st
         try:
             # EEGLAB headers may reference an absent .fdt file. Such a
             # recording cannot provide windows, so skip the whole pair.
-            raw = mne.io.read_raw_eeglab(raw_path, preload=False, verbose="ERROR")
-            clean = mne.io.read_raw_eeglab(clean_path, preload=False, verbose="ERROR")
+            raw = read_raw_eeglab(raw_path, preload=False, verbose="ERROR")
+            clean = read_raw_eeglab(clean_path, preload=False, verbose="ERROR")
         except FileNotFoundError as error:
             warnings.warn(f"Skipping incomplete EEGLAB pair {raw_path.name}: {error}", RuntimeWarning, stacklevel=2)
             continue
@@ -144,7 +149,7 @@ class SingleChannelEEGWindowDataset(Dataset[Tensor]):
         if record_index not in self._cache:
             record = self.records[record_index]
             path = record.raw_set if self.domain == "raw" else record.clean_set
-            self._cache[record_index] = mne.io.read_raw_eeglab(path, preload=False, verbose="ERROR")
+            self._cache[record_index] = read_raw_eeglab(path, preload=False, verbose="ERROR")
         return self._cache[record_index]
 
     def __getitem__(self, item_index: int) -> Tensor:

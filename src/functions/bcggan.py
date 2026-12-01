@@ -13,8 +13,12 @@ from dataclasses import dataclass
 from itertools import cycle
 from pathlib import Path
 
-import mne
 import numpy as np
+
+if __package__:
+    from .eeg_channel_names import read_raw_eeglab
+else:  # Direct script execution
+    from eeg_channel_names import read_raw_eeglab
 
 try:
     import torch
@@ -59,7 +63,7 @@ class EEGWindowDataset(Dataset[Tensor]):
 
 def load_eeglab_windows(set_path: Path, window_s: float = 1.0, stride_s: float = 1.0) -> tuple[EEGWindowDataset, float, list[str]]:
     """Read an EEGLAB .set/.fdt file and create independent training windows."""
-    raw = mne.io.read_raw_eeglab(Path(set_path), preload=True, verbose="ERROR")
+    raw = read_raw_eeglab(Path(set_path), preload=True, verbose="ERROR")
     fs = float(raw.info["sfreq"])
     return EEGWindowDataset(raw.get_data(), fs, window_s, stride_s), fs, list(raw.ch_names)
 

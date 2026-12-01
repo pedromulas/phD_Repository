@@ -4,6 +4,11 @@ from pathlib import Path
 
 import mne
 
+if __package__:
+    from .eeg_channel_names import read_raw_eeglab
+else:  # Direct script execution
+    from eeg_channel_names import read_raw_eeglab
+
 
 DEFAULT_EEG_ROOT = Path(
     r"C:\Users\pedro\Documents\DOCTORADO_Pedro\Code\phD_Repository\data\raw\Dataset1\Simultaneous_EEG_fMRI\BIDS_dataset_EEG"
@@ -56,7 +61,7 @@ def get_subject_eeg_path(
 
 def launch_interactive_eeg_viewer(eeg_path: str | Path) -> None:
     eeg_path = Path(eeg_path)
-    raw = mne.io.read_raw_eeglab(eeg_path, preload=False)
+    raw = read_raw_eeglab(eeg_path, preload=False)
 
     mne.viz.set_browser_backend("qt")
     raw.plot(

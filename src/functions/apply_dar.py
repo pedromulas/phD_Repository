@@ -4,8 +4,9 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import mne
 import numpy as np
+
+from functions.eeg_channel_names import ecg_channel_names, read_raw_eeglab
 
 from functions.dar import DARTrainer
 from functions.preprocessing_window import crop_mne_raw
@@ -21,10 +22,14 @@ def apply_dar_checkpoint(
     crop_start_seconds: float | None = None,
     crop_duration_seconds: float | None = None,
 ) -> dict[str, object]:
-    raw = mne.io.read_raw_eeglab(eeg_path, preload=True, verbose="ERROR")
+    raw = read_raw_eeglab(eeg_path, preload=True, verbose="ERROR")
     raw, crop_info = crop_mne_raw(raw, crop_start_seconds, crop_duration_seconds)
     original = raw.get_data()
-    eeg_indices = [index for index, name in enumerate(raw.ch_names) if not any(token in name.upper() for token in _AUX)]
+    cardiac = ecg_channel_names(raw)
+    eeg_indices = [
+        index for index, name in enumerate(raw.ch_names)
+        if name not in cardiac and not any(token in name.upper() for token in _AUX)
+    ]
     trainer = DARTrainer.load_checkpoint(checkpoint)
     cleaned = original.copy()
     cleaned[eeg_indices] = trainer.clean_recording(original[eeg_indices], float(raw.info["sfreq"]), batch_size)

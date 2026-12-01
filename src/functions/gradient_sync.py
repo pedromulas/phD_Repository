@@ -22,6 +22,10 @@ _DEFAULT_EXCLUDED_NAME_TOKENS = (
 )
 
 
+class NoSustainedGradientError(ValueError):
+    """The EEG did not meet the sustained-gradient detection criterion."""
+
+
 @dataclass(frozen=True)
 class GradientSyncDetection:
     t0_sample: int
@@ -376,7 +380,7 @@ def _persistent_activity_bounds(
     activity_count = np.convolve(active.astype(int), np.ones(minimum_windows, dtype=int), mode="valid")
     valid_starts = np.flatnonzero(activity_count >= required_active)
     if valid_starts.size == 0:
-        raise ValueError("No sustained high-frequency GA interval was detected.")
+        raise NoSustainedGradientError("No sustained high-frequency GA interval was detected.")
     confirmation_start = int(valid_starts[0])
     confirmation = active[confirmation_start : confirmation_start + minimum_windows]
     first_active = np.flatnonzero(confirmation)

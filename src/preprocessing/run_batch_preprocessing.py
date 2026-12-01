@@ -19,18 +19,19 @@ import time
 from datetime import UTC, datetime
 from pathlib import Path
 
-import mne
 import numpy as np
 
 try:
+    from functions.eeg_channel_names import ecg_channel_names, read_raw_eeglab, result_has_channel_labels
     from functions.bcggan_training_data import find_gradient_corrected_pairs
-    from functions.preprocessing_paths import preprocessing_output_path
+    from functions.preprocessing_paths import has_current_aas_aas_ica, preprocessing_output_path
     from functions.appear_utils import load_subject_fmri_acquisition
     from functions.preprocessing_window import PreprocessingWindow, resolve_preprocessing_window
 except ModuleNotFoundError:  # pragma: no cover - direct execution convenience
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from functions.eeg_channel_names import ecg_channel_names, read_raw_eeglab, result_has_channel_labels
     from functions.bcggan_training_data import find_gradient_corrected_pairs
-    from functions.preprocessing_paths import preprocessing_output_path
+    from functions.preprocessing_paths import has_current_aas_aas_ica, preprocessing_output_path
     from functions.appear_utils import load_subject_fmri_acquisition
     from functions.preprocessing_window import PreprocessingWindow, resolve_preprocessing_window
 
@@ -43,7 +44,7 @@ DEFAULT_FMRI_ROOT = Path("data/raw/Dataset1/Simultaneous_EEG_fMRI/BIDS_dataset_M
 DEFAULT_REFERENCE_ROOT = DEFAULT_EEG_ROOT / "derivatives/Gradient_artifact_corrected"
 DEFAULT_PREPROCESSING_ROOT = Path("data/preprocessing")
 DEFAULT_EVALUATION_ROOT = Path("data/evaluation")
-STRATEGIES = ("APPEAR", "BCGGAN", "AAS_AAS_PCA", "IVA_OBS_ICA", "DAR")
+STRATEGIES = ("APPEAR", "BCGGAN", "AAS_AAS_ICA", "IVA_OBS_ICA", "DAR")
 MANIFEST_FIELDS = (
     "strategy", "subject", "task", "raw", "reference", "processed", "status", "message",
     "preprocessing_seconds", "evaluation_seconds", "total_seconds", "reused_preprocessing",
@@ -89,7 +90,7 @@ def _command_for_strategy(
             "--crop-start-seconds", f"{window.start_sec:.12g}",
             "--crop-duration-seconds", f"{window.duration_sec:.12g}",
         ])
-    if strategy in {"APPEAR", "AAS_AAS_PCA", "IVA_OBS_ICA"}:
+    if strategy in {"APPEAR", "AAS_AAS_ICA", "IVA_OBS_ICA"}:
         command.extend(["--fmri-root", str(args.fmri_root)])
         if args.use_fmri_checkpoint and window is None:
             command.append("--use-fmri-checkpoint")
@@ -114,7 +115,7 @@ def _window_for_pair(
             flush=True,
         )
         return None
-    raw = mne.io.read_raw_eeglab(raw_path, preload=True, verbose="ERROR")
+    raw = read_raw_eeglab(raw_path, preload=True, verbose="ERROR")
     names = [
         name for name in raw.ch_names
         if not any(token in name.upper() for token in _AUXILIARY_TOKENS)
@@ -184,10 +185,11 @@ def _processed_matches_window(path: Path, window: PreprocessingWindow | None) ->
         try:
             metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
             crop = metadata.get("input_crop", {})
+            requested_stop = int(crop.get("original_stop_sample", -1)) + int(crop.get("trailing_zero_samples_removed", 0))
             return (
                 bool(crop.get("applied"))
                 and int(crop.get("original_start_sample", -1)) == window.start_sample
-                and int(crop.get("original_stop_sample", -1)) == window.stop_sample
+                and requested_stop == window.stop_sample
             )
         except (OSError, TypeError, ValueError, json.JSONDecodeError):
             return False
@@ -287,6 +289,7 @@ def main() -> None:
             window = _window_for_pair(args, pair.raw_set, subject, task)
         except (OSError, RuntimeError, ValueError) as error:
             window_error = error
+        original_raw = None
         for strategy in requested:
             print(f"Running {strategy}: {subject}/{task}", flush=True)
             processed = preprocessing_output_path(args.preprocessing_root, args.dataset_name, strategy, subject, task)
@@ -297,11 +300,17 @@ def main() -> None:
             reused = (
                 args.skip_existing
                 and processed.is_file()
+                and (strategy != "AAS_AAS_ICA" or has_current_aas_aas_ica(processed))
                 and _processed_matches_window(processed, window)
             )
             try:
                 if window_error is not None:
                     raise window_error
+                if reused:
+                    if original_raw is None:
+                        original_raw = read_raw_eeglab(pair.raw_set, preload=False, verbose="ERROR")
+                    native_ecg = ecg_channel_names(original_raw) if strategy in {"APPEAR", "AAS_AAS_ICA", "IVA_OBS_ICA"} else ()
+                    reused = result_has_channel_labels(processed, original_raw.ch_names, native_ecg_names=native_ecg)
                 if not reused:
                     preprocessing_start = time.perf_counter()
                     subprocess.run(_command_for_strategy(args, strategy, subject, task, window), check=True)
@@ -317,9 +326,15 @@ def main() -> None:
                     "--resample-reference",
                 ]
                 if window is not None:
+                    duration = window.duration_sec
+                    metadata_path = processed.with_suffix(".json")
+                    if metadata_path.is_file():
+                        crop = json.loads(metadata_path.read_text(encoding="utf-8")).get("input_crop", {})
+                        if crop.get("trailing_zero_samples_removed"):
+                            duration = float(crop["duration_sec"])
                     evaluation_command.extend([
                         "--reference-start-seconds", f"{window.start_sec:.12g}",
-                        "--max-duration-seconds", f"{window.duration_sec:.12g}",
+                        "--max-duration-seconds", f"{duration:.12g}",
                     ])
                 subprocess.run(evaluation_command, check=True)
                 evaluation_seconds = time.perf_counter() - evaluation_start

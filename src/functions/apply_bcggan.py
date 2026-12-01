@@ -5,8 +5,12 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
-import mne
 import numpy as np
+
+if __package__:
+    from .eeg_channel_names import ecg_channel_names, read_raw_eeglab
+else:  # Direct script execution
+    from eeg_channel_names import ecg_channel_names, read_raw_eeglab
 
 try:  # Supports both ``python -m functions...`` and direct script execution.
     from functions.bcggan import BCGGANTrainer
@@ -30,16 +34,25 @@ def apply_checkpoint(
     crop_duration_seconds: float | None = None,
 ) -> dict[str, object]:
     """Load only contaminated EEG, clean it, and save a portable NumPy result."""
-    raw = mne.io.read_raw_eeglab(corrupted_set, preload=True, verbose="ERROR")
+    raw = read_raw_eeglab(corrupted_set, preload=True, verbose="ERROR")
     raw, crop_info = crop_mne_raw(raw, crop_start_seconds, crop_duration_seconds)
     corrupted = raw.get_data()
     trainer = BCGGANTrainer.load_checkpoint(checkpoint)
-    if trainer.config.channels == 1:
-        eeg_indices = [index for index, name in enumerate(raw.ch_names) if not any(token in name.upper() for token in _AUXILIARY_TOKENS)]
-        cleaned = corrupted.copy()
+    cardiac = ecg_channel_names(raw)
+    cardiac_indices = [raw.ch_names.index(name) for name in cardiac]
+    eeg_indices = [
+        index for index, name in enumerate(raw.ch_names)
+        if name not in cardiac and not any(token in name.upper() for token in _AUXILIARY_TOKENS)
+    ]
+    cleaned = corrupted.copy()
+    if trainer.config.channels in (1, len(eeg_indices)):
         cleaned[eeg_indices] = trainer.clean_recording(corrupted[eeg_indices], float(raw.info["sfreq"]), window_s, stride_s, batch_size)
     else:
-        cleaned = trainer.clean_recording(corrupted, float(raw.info["sfreq"]), window_s, stride_s, batch_size)
+        # Legacy checkpoints can require a slot for every recorded channel.
+        model_input = corrupted.copy()
+        model_input[cardiac_indices] = 0
+        cleaned = trainer.clean_recording(model_input, float(raw.info["sfreq"]), window_s, stride_s, batch_size)
+        cleaned[cardiac_indices] = corrupted[cardiac_indices]
     output.parent.mkdir(parents=True, exist_ok=True)
     result: dict[str, object] = {
         "cleaned_signal": cleaned,

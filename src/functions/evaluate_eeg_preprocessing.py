@@ -18,6 +18,11 @@ import mne
 import numpy as np
 from scipy.signal import resample_poly, welch
 
+if __package__:
+    from .eeg_channel_names import EGI32_TO_1020, egi32_channel_labels, read_raw_eeglab
+else:  # Direct script execution
+    from eeg_channel_names import EGI32_TO_1020, egi32_channel_labels, read_raw_eeglab
+
 
 _AUXILIARY_TOKENS = ("ECG", "EKG", "VREF", "TRIG", "STI", "MISC", "RESP", "EOG", "EMG", "AUX")
 _BANDS = {
@@ -41,9 +46,9 @@ def _load_signal(path: Path, signal_key: str) -> tuple[np.ndarray, float, list[s
                 raise KeyError(f"{path} must contain 'fs' and 'channel_names'.")
             data = np.asarray(archive[signal_key], dtype=np.float64)
             fs = float(np.asarray(archive["fs"]).item())
-            names = [str(name) for name in archive["channel_names"].tolist()]
+            names = egi32_channel_labels(archive["channel_names"].tolist())
     elif suffix == ".set":
-        raw = mne.io.read_raw_eeglab(path, preload=True, verbose="ERROR")
+        raw = read_raw_eeglab(path, preload=True, verbose="ERROR")
         data, fs, names = raw.get_data(), float(raw.info["sfreq"]), list(raw.ch_names)
     elif suffix == ".fif":
         raw = mne.io.read_raw_fif(path, preload=True, verbose="ERROR")
@@ -232,6 +237,8 @@ def main() -> None:
     json_path.write_text(json.dumps(summary, indent=2, allow_nan=True), encoding="utf-8")
     _plot_summary(rows, summary_plot, method_name)
     psd_channel = args.psd_channel or channel_names[0]
+    if psd_channel not in psd_data:
+        psd_channel = EGI32_TO_1020.get(psd_channel, psd_channel)
     if psd_channel not in psd_data:
         raise ValueError(f"PSD channel '{psd_channel}' was not evaluated.")
     psd_plot = prefix.with_name(f"{prefix.name}_psd_{psd_channel}.png")

@@ -2,7 +2,33 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
+
+AAS_GRADIENT_SEGMENTATION = "volume"
+AAS_GRADIENT_RECONSTRUCTION = "original_sample_grid_refined_transitions"
+AAS_BCG_RECONSTRUCTION = "baseline_centered_tapered"
+EEG_CHANNEL_NOMENCLATURE = "egi32_verified_1020"
+AAS_ICA_QUALITY_VERSION = 1
+
+
+def has_current_aas_aas_ica(output: Path) -> bool:
+    """Identify results generated with the current AAS_AAS_ICA stages."""
+    try:
+        metadata = json.loads(output.with_suffix(".json").read_text(encoding="utf-8"))
+        gradient = metadata["ga_aas"]
+        return (
+            gradient["segmentation"] == AAS_GRADIENT_SEGMENTATION
+            and gradient["reconstruction"] == AAS_GRADIENT_RECONSTRUCTION
+            and metadata["bcg_aas"]["reconstruction"] == AAS_BCG_RECONSTRUCTION
+            and metadata.get("channel_nomenclature") == EEG_CHANNEL_NOMENCLATURE
+            and metadata.get("ica_method") == "infomax"
+            and metadata.get("ecg_gradient_reference") is True
+            and metadata.get("eeg_quality", {}).get("version") == AAS_ICA_QUALITY_VERSION
+            and output.with_name(f"{output.stem}_ica.fif").is_file()
+        )
+    except (OSError, KeyError, TypeError, ValueError):
+        return False
 
 
 def subject_output_name(subject: str) -> str:

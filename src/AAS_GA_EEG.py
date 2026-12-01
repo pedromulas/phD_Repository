@@ -1,7 +1,8 @@
 from pathlib import Path
 
-import mne
 import numpy as np
+
+from functions.eeg_channel_names import read_raw_eeglab
 
 from functions.aas_ga import run_aas_pipeline
 
@@ -28,7 +29,7 @@ def get_eeg_set_path(
 
 def load_eeg_array(eeg_path: Path) -> tuple[np.ndarray, float, list[str]]:
     """Load EEG data from EEGLAB and return channels x samples."""
-    raw = mne.io.read_raw_eeglab(eeg_path, preload=True, verbose="ERROR")
+    raw = read_raw_eeglab(eeg_path, preload=True, verbose="ERROR")
     data = raw.get_data()
     fs = float(raw.info["sfreq"])
     channel_names = list(raw.ch_names)

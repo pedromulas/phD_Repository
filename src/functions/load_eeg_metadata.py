@@ -1,5 +1,9 @@
 from pathlib import Path
-import mne
+
+if __package__:
+    from .eeg_channel_names import read_raw_eeglab
+else:  # Direct script execution
+    from eeg_channel_names import read_raw_eeglab
 
 EEG_FILENAME_SET_SUFFIX = "_task-fmrirestingec_eeg.set"
 
@@ -14,7 +18,7 @@ def load_eeg_metadata(set_path: Path) -> dict:
     """Open an EEGLAB .set file and collect basic metadata for inspection."""
     
     set_path = Path(set_path)
-    raw = mne.io.read_raw_eeglab(set_path, preload=False, verbose="ERROR")
+    raw = read_raw_eeglab(set_path, preload=False, verbose="ERROR")
     info = raw.info
 
     return info
